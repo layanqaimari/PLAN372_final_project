@@ -1,0 +1,326 @@
+---
+title: PLAN 372 Final Project
+author: Layan Qaimari
+---
+
+```{r}
+# Load libraries
+library(tidyverse)
+library(lubridate)
+library(sf)
+library(ggplot2)
+library(ggspatial)
+library(here)
+library(terra)
+library(ggthemes)
+library(tidycensus)
+library (gtsummary)
+library(tmap)
+library(spatialreg)
+library(spdep)
+library (broom.helpers)
+```
+
+```{r}
+# Load Data
+##load health atlas data
+health = read_csv(here::here("data", "health-atlas.csv"))
+                  
+## load jail data
+jail = read_csv(here::here("data", "incarceration.csv"))
+
+##load data dictionary for health atlas data
+data_dict = read_csv(here::here("data", "Health-Atlas-data-dictionary.csv"))
+
+##ACS data dictionary
+acs_vars = load_variables(2019, "acs5") #variable dictionary
+
+#county geometry data through ACS
+county = get_acs(
+  geography="county",  
+  variables=c(
+    "pcnt_black"=	"B01001B_001"
+  ),
+  year=2020,
+  survey="acs5",
+  output="wide",
+  geometry=T
+)
+
+head(health)
+head(jail)
+head (county)
+```
+
+-------------------------------------------------------------------------------------------------------------
+### Cleaning Data
+---------------------------------------------------------------------------------------------------------------
+
+```{r}
+#cleaning health data
+health <- health |>
+  select ("GEOID", 
+          "pct_poverty_all", 	
+          "pct_disabled", 
+          "pct_bachelors",
+          "total_pop", 
+          "perc_rural",
+          "adults_50-75",
+          "pct_black") |>
+  filter(!is.na(pct_disabled)) |>
+  rename(Poverty="pct_poverty_all",
+         Race= "pct_black",
+         Total_Population= "total_pop",
+         Rurality= "perc_rural",
+         Age= "adults_50-75",
+         Education= "pct_bachelors")
+  
+
+#cleaning jail data
+jail <- jail |>
+  filter (!(state_fips=="AK")) |>
+  filter (!(state_fips=="HI")) |>
+  select ("state_fips", 
+          "county_name",
+          "fips",
+          "urbanicity",
+          "total_pop",
+          "total_pop_15to64",
+          "male_pop_15to64",
+          "black_pop_15to64",
+          "black_male_pop_15to64",
+          "total_incarceration",
+          "total_jail_pop",
+          "black_jail_pop") |>
+  mutate (jail_rate = (total_jail_pop/male_pop_15to64)*1000) |> #normalizing the jail rate. I used the total male population aged 15 to 64 to normalize by the population that is affected by jail incarceration.
+  mutate (black_jail_rate = (black_jail_pop/black_male_pop_15to64)*1000)
+
+
+#joining the datasets 
+jail_health <- jail |>
+  left_join(health, by= c("fips"= "GEOID"))
+
+jail_health_county <- jail_health |>
+  left_join (county, by = c ("fips" ="GEOID"))
+
+#cleaning dataset
+jail_health_county$Age =(jail_health_county$Age)/(jail_health_county$total_pop)*100
+  
+```
+
+----------------------------------------------------------------------------------------------------------------
+### Exploratory Data Analysis
+---------------------------------------------------------------------------------------------------------------
+
+#### Descriptive Statistics Table
+```{r}
+table1 <- 
+  jail_health_county|> 
+  tbl_summary(
+    include = c(jail_rate, black_jail_rate, pct_disabled),
+    statistic= list(all_continuous() ~ "{median} ({sd})")) |>
+   bold_labels() |>
+  add_n() |>
+    modify_caption("**Table 1. Primary Variable Descriptive Statistics Table**")
+table1
+
+table2 <- 
+  jail_health_county|> 
+  tbl_summary(include = c(Poverty, Education, Race, Rurality, Age),
+              statistic= list(all_continuous() ~ "{median} ({sd})"),
+              missing =  "no") |>
+   bold_labels() |>
+    modify_caption("**Table 2. Demographic and Socioeconomic Characteristics Descriptive Statistics Table**")
+
+table2
+```
+
+#### Historgram of variables
+```{r}
+#histogram of general jail rate 
+ggplot(jail_health_county, aes(x=jail_rate)) +
+  geom_histogram(bins=50) +
+  ggtitle("Histogram of the General Jail Rate by County")
+
+#histogram of race-specific jail rate 
+ggplot(jail_health_county, aes(x=black_jail_rate)) +
+  geom_histogram(bins=50) +
+  ggtitle("Histogram of the Race-Specific Jail Rate by County")
+
+#histogram of Disability Rate
+ggplot(jail_health_county, aes(x=pct_disabled)) +
+  geom_histogram(bins=50) +
+  ggtitle("Histogram of the Percent Disabled by County")
+
+```
+
+#### Scatterplots of variables
+```{r}
+
+scatterplot1<- ggplot(jail_health_county, aes(x=jail_rate, y=pct_disabled)) +
+  geom_point(size=0.1) +
+  ggtitle("Correlation between General Jail Rate and Percent Disabled per County ")
+scatterplot1
+
+scatterplot2<- ggplot(jail_health_county, aes(x=black_jail_rate, y=pct_disabled)) +
+  geom_point(size=0.1)+
+  ggtitle("Correlation between Race-Specifc Jail Rate and Percent Disabled per County ")
+scatterplot2
+```
+
+
+
+#### Descriptive Maps
+```{r}
+#Descriptive Map (General Jail incarceration Rate)
+map1<- ggplot() +
+  layer_spatial(data=jail_health_county, aes(fill=jail_rate, color = NA)) +
+    theme_minimal() +
+    theme(
+      axis.text = element_blank(),
+      panel.grid = element_blank(),
+          panel.background = element_rect(color="black", fill=NA) 
+
+    ) +
+    annotation_scale() +
+    scale_fill_binned(
+      breaks=round(unname(quantile(jail_health_county$jail_rate, c(0, 0.2, 0.4, 0.6, 0.8, 1.0), na.rm=T))),
+      limits=range(jail_health_county$jail_rate),
+      palette="Blues"
+    ) +
+  ggtitle("Spatial Distribution of General Jail Incarceration Rate", subtitle = "Jail Incarceration Rate per 1000 Male Residents aged 15-64")
+
+
+map1
+```
+
+```{r}
+#Descriptive Map (Race-specific Jail incarceration Rate)
+map2 <- ggplot() +
+  layer_spatial(data=jail_health_county, aes(fill=black_jail_rate, color = NA)) +
+    theme_minimal() +
+    theme(
+      axis.text = element_blank(),
+      panel.grid = element_blank(),
+      panel.background = element_rect(color="black", fill=NA) 
+
+    ) +
+    annotation_scale() +
+    scale_fill_binned(
+      breaks=round(unname(quantile(jail_health_county$jail_rate, c(0, 0.2, 0.4, 0.6, 0.8, 1.0), na.rm=T))),
+      limits=range(jail_health_county$jail_rate),
+      palette="Greens"
+    ) +
+  ggtitle("Spatial Distribution of Race-Specific Jail Incarceration Rate", subtitle = "Jail Incarceration Rate per 1000 Black Male Residents aged 15-64")
+map2
+```
+
+```{r}
+map3<- ggplot() +
+  layer_spatial(data=jail_health_county, aes(fill=pct_disabled, color = NA)) +
+    theme_minimal() +
+    theme(
+      axis.text = element_blank(),
+      panel.grid = element_blank(),
+      panel.background = element_rect(color="black", fill=NA) 
+
+    ) +
+    annotation_scale() +
+    scale_fill_binned(
+      breaks=round(unname(quantile(jail_health_county$pct_disabled, c(0, 0.2, 0.4, 0.6, 0.8, 1.0), na.rm=T))),
+      limits=range(jail_health_county$pct_disabled),
+      palette="Reds"
+    ) +
+  ggtitle("Spatial Distribution of Disability Rate")
+map3
+```
+
+
+
+--------------------------------------------------------------------------------------------------------------
+### Linear Regression
+--------------------------------------------------------------------------------------------------------------
+
+#### Model 1- Jail Rate (overall) 
+```{r}
+model1 = lm(pct_disabled~jail_rate, jail_health_county)
+
+summary(model1)
+```
+
+#### Model 2 - Jail Rate (overall) 
+```{r}
+model2 = lm(pct_disabled~jail_rate+Rurality, jail_health_county)
+summary(model2)
+```
+
+#### Model 3 - Jail Rate (overall) 
+```{r}
+model3 = lm(pct_disabled~jail_rate+Rurality+Poverty+Education+Race, jail_health_county)
+summary(model3)
+```
+
+###Table Regressions
+
+```{r}
+#build regression tables
+t1 <- tbl_regression(model1, label= list(jail_rate= "Jail Rate"))
+
+t2 <- tbl_regression(model2, label= list(jail_rate= "Jail Rate", Rurality = "Percent Rural"))
+
+t3 <- tbl_regression(model3, label= list(jail_rate= "Jail Rate", Rurality = "Percent Rural", Poverty= " Poverty Rate", Education= "Education (Percent of Residents with Bachelors or Higher)", Race= "Percent or Residents who Identify as Black"))
+
+#merge regression tables
+tbl_merge <-
+  tbl_merge(
+    tbls = list(t1, t2, t3),
+    tab_spanner = c("**Model 1**", "**Model 2**","**Model 3**")
+  )
+tbl_merge
+```
+
+
+#### Model 1- Jail Rate (race-specific) 
+```{r}
+model1r = lm(pct_disabled~black_jail_rate, jail_health_county)
+
+summary(model1r)
+```
+
+#### Model 2 - Jail Rate (race-specific) 
+```{r}
+model2r = lm(pct_disabled~black_jail_rate+Rurality, jail_health_county)
+summary(model2r)
+```
+
+#### Model 3 - Jail Rate (race-specifcic) 
+```{r}
+model3r = lm(pct_disabled~black_jail_rate+Rurality+Poverty+Education+Race, jail_health_county)
+summary(model3r)
+```
+
+```{r}
+#build regression tables
+t1r <- tbl_regression(model1r, label= list(black_jail_rate= "Jail Rate (per Black Residents)"))
+
+t2r <- tbl_regression(model2r, label= list(black_jail_rate= "Jail Rate (per Black Residents)", Rurality = "Percent Rural"))
+
+t3r <- tbl_regression(model3r, label= list(black_jail_rate= "Jail Rate (per Black Residents)", Rurality = "Percent Rural", Poverty= " Poverty Rate", Education= "Education (Percent of Residents with Bachelors or Higher)", Race= "Percent or Residents who Identify as Black"))
+
+#merge regression tables
+tbl_merge_r <-
+  tbl_merge(
+    tbls = list(t1r, t2r, t3r),
+    tab_spanner = c("**Model 1**", "**Model 2**","**Model 3**")
+  )
+tbl_merge_r
+```
+
+
+
+### Code Sources
+https://www.danieldsjoberg.com/gtsummary/ 
+
+
+
+
